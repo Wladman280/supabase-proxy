@@ -13,7 +13,7 @@ ALLOWED_PREFIXES = (
     "/graphql/v1/",
 )
 
-# Headers that the browser is allowed to send in a CORS request.
+# Headers allowed in browser CORS preflight requests.
 ALLOWED_REQUEST_HEADERS = {
     "apikey",
     "authorization",
@@ -24,6 +24,7 @@ ALLOWED_REQUEST_HEADERS = {
     "range",
     "accept-profile",
     "content-profile",
+    "prefer",
     "x-supabase-api-version",
     "x-supabase-client-platform",
     "x-supabase-client-version",
@@ -78,8 +79,6 @@ def handler(request):
     raw_target = request.query.get("path", "")
     target_path = urlsplit(raw_target).path or "(empty)"
 
-    # Diagnostic log: deliberately excludes query values, bodies,
-    # API keys, passwords, cookies and Authorization tokens.
     requested_method = get_header(
         request.headers, "access-control-request-method"
     )
@@ -87,6 +86,7 @@ def handler(request):
         request.headers, "access-control-request-headers"
     )
 
+    # Diagnostic log excludes query values, bodies and credentials.
     print(
         "PROXY_DIAG",
         "method=", method,
@@ -97,7 +97,6 @@ def handler(request):
         flush=True,
     )
 
-    # Only the published GitHub Pages origin is allowed.
     if origin != ALLOWED_ORIGIN:
         print("PROXY_DIAG rejected_origin", flush=True)
         return ("Forbidden: origin not allowed", 403, {})
@@ -146,7 +145,6 @@ def handler(request):
     if not any(parsed.path.startswith(prefix) for prefix in ALLOWED_PREFIXES):
         return make_response("Path not allowed", 404, origin=origin)
 
-    # raw_target includes the original query string; it is not logged.
     target_url = SUPABASE_URL + raw_target
 
     body = getattr(request, "body", None)
@@ -170,7 +168,6 @@ def handler(request):
             upstream = urlopen(upstream_request, timeout=25)
             status = upstream.status
         except HTTPError as error:
-            # HTTP errors from Supabase still contain a useful response body.
             upstream = error
             status = error.code
 
@@ -194,11 +191,9 @@ def handler(request):
         return make_response(data, status, upstream_headers, origin)
 
     except (HTTPError, URLError, TimeoutError, OSError) as error:
-        # Do not log request headers, request body or credential values.
         print(
             "PROXY_DIAG upstream_error",
             "type=", type(error).__name__,
-            "message=", str(error)[:300],
             flush=True,
         )
         return make_response(
@@ -209,7 +204,6 @@ def handler(request):
         print(
             "PROXY_DIAG unexpected_error",
             "type=", type(error).__name__,
-            "message=", str(error)[:300],
             flush=True,
         )
         return make_response(
