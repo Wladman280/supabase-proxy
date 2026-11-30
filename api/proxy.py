@@ -1,4 +1,4 @@
-from urllib.request import Request, urlopen
+from urllib.request import Request, urlopen, HTTPRedirectHandler, build_opener
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
@@ -12,200 +12,126 @@ ALLOWED_PREFIXES = (
     "/functions/v1/",
     "/graphql/v1/",
 )
+ALLOWED_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD"
 
-# Headers allowed in browser CORS preflight requests.
-ALLOWED_REQUEST_HEADERS = {
-    "apikey",
-    "authorization",
-    "content-type",
-    "x-client-info",
-    "x-upsert",
-    "accept",
-    "range",
-    "accept-profile",
-    "content-profile",
-    "prefer",
-    "x-supabase-api-version",
-    "x-supabase-client-platform",
-    "x-supabase-client-version",
-    "x-supabase-client-runtime",
+# Какие заголовки клиента пересылаем в Supabase (белый список).
+# Остальное (cookie, referer, x-forwarded-*, cf-*, sec-*, accept-encoding...) не нужно.
+FORWARD_HEADERS = {
+    "apikey", "authorization", "content-type", "accept", "range",
+    "accept-profile", "content-profile", "prefer", "x-client-info",
+    "x-upsert", "cache-control", "if-none-match", "x-region",
+}
+FORWARD_PREFIXES = ("x-supabase-",)
+
+# Заголовки ответа, которые нельзя возвращать как есть.
+DROP_RESPONSE_HEADERS = {
+    "connection", "keep-alive", "transfer-encoding", "content-length",
+    "content-encoding", "upgrade", "te", "trailer", "server",
 }
 
-# Hop-by-hop headers must not be forwarded between HTTP connections.
-BLOCKED_HEADERS = {
-    "host",
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "content-length",
-    "upgrade",
-    "origin",
-}
+# Заголовки, которые JS должен видеть в ответе (например Content-Range для count).
+EXPOSE_HEADERS = (
+    "Content-Range, Content-Type, X-Supabase-Api-Version, "
+    "Retry-After, ETag, Location"
+)
+
+
+class NoRedirect(HTTPRedirectHandler):
+    """Не следуем за редиректами на сервере — отдаём их клиенту как есть."""
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+OPENER = build_opener(NoRedirect)
 
 
 def get_header(headers, name, default=""):
-    """Read a header without depending on its capitalization."""
     for key, value in headers.items():
         if key.lower() == name.lower():
             return value
     return default
 
 
-def make_response(body, status=200, headers=None, origin=""):
-    """Build a response and add CORS headers only for our site origin."""
-    result_headers = dict(headers or {})
-
+def cors(origin, extra=None):
+    h = dict(extra or {})
     if origin == ALLOWED_ORIGIN:
-        result_headers["Access-Control-Allow-Origin"] = ALLOWED_ORIGIN
-        result_headers["Access-Control-Allow-Methods"] = (
-            "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD"
-        )
-        result_headers["Access-Control-Allow-Headers"] = ", ".join(
-            sorted(ALLOWED_REQUEST_HEADERS)
-        )
-        result_headers["Access-Control-Max-Age"] = "86400"
-        result_headers["Vary"] = "Origin"
+        h["Access-Control-Allow-Origin"] = ALLOWED_ORIGIN
+        h["Access-Control-Allow-Methods"] = ALLOWED_METHODS
+        h["Access-Control-Expose-Headers"] = EXPOSE_HEADERS
+        h["Access-Control-Max-Age"] = "86400"
+        h["Vary"] = "Origin"
+    return h
 
-    return (body, status, result_headers)
+
+def respond(body, status, origin, headers=None):
+    return (body, status, cors(origin, headers))
 
 
 def handler(request):
     origin = get_header(request.headers, "origin")
-    method = request.method
+    method = request.method.upper()
     raw_target = request.query.get("path", "")
-    target_path = urlsplit(raw_target).path or "(empty)"
-
-    requested_method = get_header(
-        request.headers, "access-control-request-method"
-    )
-    requested_headers = get_header(
-        request.headers, "access-control-request-headers"
-    )
-
-    # Diagnostic log excludes query values, bodies and credentials.
-    print(
-        "PROXY_DIAG",
-        "method=", method,
-        "origin=", repr(origin),
-        "path=", repr(target_path),
-        "requested_method=", repr(requested_method),
-        "requested_headers=", repr(requested_headers),
-        flush=True,
-    )
-
-    if origin != ALLOWED_ORIGIN:
-        print("PROXY_DIAG rejected_origin", flush=True)
-        return ("Forbidden: origin not allowed", 403, {})
-
-    # Handle browser CORS preflight without contacting Supabase.
-    if method == "OPTIONS":
-        if requested_method:
-            allowed_methods = {
-                "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"
-            }
-            if requested_method.upper() not in allowed_methods:
-                return make_response(
-                    "CORS method not allowed", 405, origin=origin
-                )
-
-        if requested_headers:
-            requested = {
-                item.strip().lower()
-                for item in requested_headers.split(",")
-                if item.strip()
-            }
-            unknown = requested - ALLOWED_REQUEST_HEADERS
-            if unknown:
-                print(
-                    "PROXY_DIAG rejected_preflight_headers=",
-                    repr(sorted(unknown)),
-                    flush=True,
-                )
-                return make_response(
-                    "CORS headers not allowed", 403, origin=origin
-                )
-
-        return make_response("", 204, origin=origin)
-
-    if not raw_target:
-        return make_response(
-            "Missing path parameter", 400, origin=origin
-        )
-
     parsed = urlsplit(raw_target)
 
-    # Do not allow absolute URLs or external hosts.
-    if parsed.scheme or parsed.netloc:
-        return make_response("Invalid target", 400, origin=origin)
+    print("PROXY_DIAG", method, repr(origin), repr(parsed.path or "(empty)"), flush=True)
 
-    if not any(parsed.path.startswith(prefix) for prefix in ALLOWED_PREFIXES):
-        return make_response("Path not allowed", 404, origin=origin)
+    if origin != ALLOWED_ORIGIN:
+        return ("Forbidden: origin not allowed", 403, {})
 
-    target_url = SUPABASE_URL + raw_target
+    # --- CORS preflight: отвечаем сами. Origin уже проверен, поэтому
+    # просто разрешаем то, что браузер запросил (supabase-js шлёт разные заголовки).
+    if method == "OPTIONS":
+        h = cors(origin)
+        req_headers = get_header(request.headers, "access-control-request-headers")
+        if req_headers:
+            h["Access-Control-Allow-Headers"] = req_headers
+        return ("", 204, h)
+
+    if not raw_target:
+        return respond("Missing path parameter", 400, origin)
+    if parsed.scheme or parsed.netloc or not raw_target.startswith("/"):
+        return respond("Invalid target", 400, origin)
+    if ".." in parsed.path or not parsed.path.startswith(ALLOWED_PREFIXES):
+        return respond("Path not allowed", 404, origin)
 
     body = getattr(request, "body", None)
     if isinstance(body, str):
         body = body.encode("utf-8")
+    if method in ("GET", "HEAD"):
+        body = None
 
-    forwarded_headers = {}
+    headers = {}
     for key, value in request.headers.items():
-        if key.lower() not in BLOCKED_HEADERS:
-            forwarded_headers[key] = value
+        k = key.lower()
+        if k in FORWARD_HEADERS or k.startswith(FORWARD_PREFIXES):
+            headers[key] = value
+    headers["Accept-Encoding"] = "identity"   # чтобы не получить gzip/br и не ломать тело
+    headers.setdefault("User-Agent", "supabase-proxy/1.0")
 
     upstream_request = Request(
-        target_url,
-        data=body,
-        headers=forwarded_headers,
-        method=method,
+        SUPABASE_URL + raw_target, data=body, headers=headers, method=method
     )
 
     try:
         try:
-            upstream = urlopen(upstream_request, timeout=25)
-            status = upstream.status
-        except HTTPError as error:
+            upstream = OPENER.open(upstream_request, timeout=25)
+        except HTTPError as error:   # 3xx/4xx/5xx — тоже нормальный ответ для клиента
             upstream = error
-            status = error.code
-
+        status = upstream.status if hasattr(upstream, "status") else upstream.code
         data = upstream.read()
-        upstream_headers = {}
 
+        out = {}
         for key, value in upstream.headers.items():
-            lower = key.lower()
-            if (
-                lower not in BLOCKED_HEADERS
-                and not lower.startswith("access-control-")
-            ):
-                upstream_headers[key] = value
+            k = key.lower()
+            if k not in DROP_RESPONSE_HEADERS and not k.startswith("access-control-"):
+                out[key] = value
 
-        print(
-            "PROXY_DIAG upstream_response",
-            "status=", status,
-            "path=", repr(target_path),
-            flush=True,
-        )
-        return make_response(data, status, upstream_headers, origin)
+        print("PROXY_DIAG upstream", status, flush=True)
+        return respond(data, status, origin, out)
 
-    except (HTTPError, URLError, TimeoutError, OSError) as error:
-        print(
-            "PROXY_DIAG upstream_error",
-            "type=", type(error).__name__,
-            flush=True,
-        )
-        return make_response(
-            "Proxy upstream error", 502, origin=origin
-        )
-
+    except (URLError, TimeoutError, OSError) as error:
+        print("PROXY_DIAG upstream_error", type(error).__name__, flush=True)
+        return respond("Proxy upstream error", 502, origin)
     except Exception as error:
-        print(
-            "PROXY_DIAG unexpected_error",
-            "type=", type(error).__name__,
-            flush=True,
-        )
-        return make_response(
-            "Proxy internal error", 500, origin=origin
-        )
+        print("PROXY_DIAG unexpected_error", type(error).__name__, flush=True)
+        return respond("Proxy internal error", 500, origin)
