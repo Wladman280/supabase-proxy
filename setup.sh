@@ -19,8 +19,8 @@ echo ">> IP: $IP"
 echo ">> Адрес прокси: https://$HOST"
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
-apt-get install -y nginx certbot python3-certbot-nginx curl
+apt-get -o DPkg::Lock::Timeout=600 update -y
+apt-get -o DPkg::Lock::Timeout=600 install -y nginx certbot python3-certbot-nginx curl
 
 cat > /etc/nginx/conf.d/00-ws-map.conf <<'CONF'
 map $http_upgrade $connection_upgrade {

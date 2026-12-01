@@ -16,8 +16,8 @@ LOCAL="$(hostname -I | awk '{print $1}')"
 echo ">> Публичный IP: $IP (локальный: $LOCAL)"
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
-apt-get install -y coturn
+apt-get -o DPkg::Lock::Timeout=600 update -y
+apt-get -o DPkg::Lock::Timeout=600 install -y coturn
 
 EXT="$IP"
 [ "$LOCAL" != "$IP" ] && EXT="$IP/$LOCAL"
