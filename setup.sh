@@ -12,8 +12,16 @@ if [ "$(id -u)" -ne 0 ]; then echo "Запустите через sudo"; exit 1;
 
 IP="$(curl -4 -fsS --max-time 10 https://api.ipify.org || true)"
 [ -z "$IP" ] && IP="$(hostname -I | awk '{print $1}')"
+SSLIP="${IP//./-}.sslip.io"
 if [ -z "$HOST" ]; then
-  HOST="${IP//./-}.sslip.io"
+  HOST="$SSLIP"
+fi
+# при своём домене сохраняем и адрес sslip.io (чтобы старые ссылки работали)
+NAMES="$HOST"
+CERT_ARGS=(-d "$HOST")
+if [ "$HOST" != "$SSLIP" ]; then
+  NAMES="$HOST $SSLIP"
+  CERT_ARGS=(-d "$HOST" -d "$SSLIP")
 fi
 echo ">> IP: $IP"
 echo ">> Адрес прокси: https://$HOST"
@@ -34,7 +42,7 @@ cat > /etc/nginx/sites-available/supabase-proxy <<CONF
 server {
     listen 80;
     listen [::]:80;
-    server_name $HOST;
+    server_name $NAMES;
 
     client_max_body_size 60m;
 
@@ -76,7 +84,7 @@ if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
   ufw allow 80/tcp; ufw allow 443/tcp
 fi
 
-certbot --nginx -d "$HOST" --non-interactive --agree-tos \
+certbot --nginx "${CERT_ARGS[@]}" --non-interactive --agree-tos --expand \
   --register-unsafely-without-email --redirect
 
 echo
